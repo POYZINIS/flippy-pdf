@@ -5,7 +5,11 @@ const { pathToFileURL } = require('node:url');
 const { pdfArgument, Documents } = require('./documents.cjs');
 
 app.setName('PDFthing');
-protocol.registerSchemesAsPrivileged([{ scheme: 'pdfthing', privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
+// codeCache lets V8 keep compiled copies of the reader and PDF engine scripts,
+// so later launches skip most of their parse and compile time.
+protocol.registerSchemesAsPrivileged([{ scheme: 'pdfthing', privileges: { standard: true, secure: true, supportFetchAPI: true, codeCache: true } }]);
+// On machines with two graphics adapters, render on the fast one.
+app.commandLine.appendSwitch('force_high_performance_gpu');
 let window;
 const smoke = process.argv.includes('--smoke-test');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
@@ -96,7 +100,7 @@ app.whenReady().then(async () => {
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   window.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-    callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-src 'none'"] } });
+    callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-src 'none'"] } });
   });
   ipcMain.handle('window:get-state', event => { if (trusted(event)) return state(); });
   ipcMain.handle('pdf:ready', event => { if (trusted(event)) { readerReady = true; void deliverFile(); } });

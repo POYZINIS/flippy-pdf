@@ -193,3 +193,128 @@ test('graphics context loss recovers discarded book rasters in scroll view', asy
   await expect(page.locator('[data-page="1"] canvas')).toBeAttached();
   expect(await page.locator('[data-page="1"] canvas').evaluate(canvas => canvas.width)).toBeGreaterThan(0);
 });
+
+test('scroll view zooms about the pointer, pans by dragging and stays sharp when magnified', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/');
+  await upload(page, pdfFile('Zoom.pdf', 12));
+  await page.getByRole('button', { name: 'Scroll view' }).click();
+  const scroll = page.locator('.scroll-view');
+  const zoom = page.getByRole('button', { name: 'Fit to window' });
+  await expect(page.locator('[data-page="1"] canvas.page-base')).toBeAttached();
+  // At rest a page's raster has exactly the pixels it is shown with.
+  expect(await page.locator('[data-page="1"] canvas.page-base').evaluate(canvas => {
+    const rect = canvas.getBoundingClientRect();
+    return [canvas.width - rect.width * devicePixelRatio, canvas.height - rect.height * devicePixelRatio].every(difference => Math.abs(difference) < .01);
+  })).toBe(true);
+  const box = await scroll.boundingBox();
+  const point = { x: box.x + box.width / 2 + 120, y: box.y + 300 };
+  const under = () => page.evaluate(({ x, y }) => {
+    const rect = document.querySelector('[data-page="1"]').getBoundingClientRect();
+    return [(x - rect.left) / rect.width, (y - rect.top) / rect.height];
+  }, point);
+  await page.mouse.move(point.x, point.y);
+  await page.keyboard.down('Control');
+  // A column narrower than the window stays centred; once it is wider,
+  // whatever is under the pointer stays under it.
+  for (let step = 0; step < 2; step++) await page.mouse.wheel(0, -200);
+  await expect(zoom).toHaveText('182%');
+  await expect.poll(() => scroll.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  const before = await under();
+  for (let step = 0; step < 4; step++) await page.mouse.wheel(0, -200);
+  await page.keyboard.up('Control');
+  await expect(zoom).toHaveText('605%');
+  await expect.poll(() => page.locator('[data-page="1"]').evaluate(element => element.offsetWidth)).toBe(5445);
+  const after = await under();
+  expect(Math.abs(after[0] - before[0])).toBeLessThan(.005);
+  expect(Math.abs(after[1] - before[1])).toBeLessThan(.005);
+  // Beyond the whole-page limit, the visible part is rendered at full detail.
+  const detail = page.locator('[data-page="1"] canvas.page-detail');
+  await expect(detail).toBeAttached();
+  expect(await detail.evaluate(canvas => canvas.width / (canvas.getBoundingClientRect().width * devicePixelRatio))).toBeCloseTo(1, 2);
+  expect(await detail.evaluate(canvas => {
+    const rect = canvas.getBoundingClientRect();
+    return rect.left <= 0 && rect.top <= 60 && rect.right >= innerWidth - 20 && rect.bottom >= innerHeight - 20;
+  })).toBe(true);
+  // Dragging moves the document in both directions.
+  const start = await scroll.evaluate(element => [element.scrollLeft, element.scrollTop]);
+  await page.mouse.down();
+  await page.mouse.move(point.x - 150, point.y - 100, { steps: 6 });
+  await page.mouse.up();
+  expect(await scroll.evaluate(element => [element.scrollLeft, element.scrollTop])).toEqual([start[0] + 150, start[1] + 100]);
+  await expect(scroll).not.toHaveClass(/is-panning/);
+  // A plain wheel still scrolls, and the keyboard zoom keeps working.
+  await page.mouse.wheel(0, 400);
+  await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBeGreaterThan(start[1] + 100);
+  await expect(zoom).toHaveText('605%');
+  await page.keyboard.press('+');
+  await expect(zoom).toHaveText('726%');
+  await page.keyboard.press('+');
+  await expect(zoom).toHaveText('800%');
+  await expect(page.getByRole('button', { name: 'Zoom in', exact: true })).toBeDisabled();
+  await zoom.click();
+  await expect(zoom).toHaveText('100%');
+  await expect(page.locator('canvas.page-detail')).toHaveCount(0);
+  expect(await scroll.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test('book view renders the visible region at full detail when magnified', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/');
+  await upload(page);
+  const book = page.locator('.book-view');
+  const zoom = page.getByRole('button', { name: 'Fit to window' });
+  // The drawing buffer has every pixel of the display.
+  expect(await page.locator('.book-view canvas').evaluate(canvas => {
+    const rect = canvas.getBoundingClientRect();
+    return [canvas.width - Math.round(rect.width * devicePixelRatio), canvas.height - Math.round(rect.height * devicePixelRatio)];
+  })).toEqual([0, 0]);
+  await book.hover();
+  for (let step = 0; step < 8; step++) await page.mouse.wheel(0, -300);
+  await expect(zoom).toHaveText('800%');
+  await expect(page.getByRole('button', { name: 'Zoom in', exact: true })).toBeDisabled();
+  await expect(book).toHaveAttribute('data-detail', 'sharp');
+  // Panning far enough asks for the newly visible region.
+  const box = await book.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down({ button: 'middle' });
+  await page.mouse.move(box.x + box.width / 2 - 400, box.y + box.height / 2 - 300, { steps: 8 });
+  await page.mouse.up({ button: 'middle' });
+  await expect(book).toHaveAttribute('data-detail', 'sharp');
+  await zoom.click();
+  await expect(zoom).toHaveText('100%');
+  await expect(book).toHaveAttribute('data-detail', 'none');
+  expect(errors).toEqual([]);
+});
+
+test('a page jump made before the scroll view has laid out is kept', async ({ page }) => {
+  await page.goto('/');
+  await upload(page, pdfFile('Jump.pdf', 30));
+  // Switch views and ask for a page within the same task, before the browser
+  // has had a chance to measure the new view.
+  const laidOut = await page.evaluate(async () => {
+    document.querySelector('[aria-label="Scroll view"]').click();
+    // Microtasks only: React mounts the view, the browser does not render.
+    for (let i = 0; i < 100 && !document.querySelector('.scroll-view'); i++) await null;
+    const view = document.querySelector('.scroll-view');
+    const pages = view.querySelectorAll('[data-page]').length;
+    const input = document.querySelector('[aria-label="Page number"]');
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '17');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    return pages;
+  });
+  expect(laidOut).toBe(0);
+  await expect(page.getByRole('textbox', { name: 'Page number' })).toHaveValue('17');
+  await expect(page.locator('[data-page="17"] canvas.page-base')).toBeAttached();
+  const top = await page.evaluate(() => {
+    const view = document.querySelector('.scroll-view');
+    return view.querySelector('[data-page="17"]').getBoundingClientRect().top - view.getBoundingClientRect().top;
+  });
+  expect(top).toBeGreaterThan(0);
+  expect(top).toBeLessThan(60);
+});

@@ -1,6 +1,103 @@
 # Memory use
 
-## Changes
+Version 1.1.0 spends memory to make reading instant and sharp. This page
+states what it keeps, the limits on it, and what that costs; the record of the
+earlier, memory-first design follows for reference.
+
+## What is kept, and the limits
+
+Budgets follow the machine (`navigator.deviceMemory` and the number of
+cores), in `src/app/raster.js`:
+
+| | 8 GB or more | 4-8 GB | Less than 4 GB |
+| --- | ---: | ---: | ---: |
+| Largest whole-page raster | 8 megapixels | 5 megapixels | 3 megapixels |
+| Neighbouring book pages ready on the GPU | 320 MiB | 128 MiB | 48 MiB |
+| Recently used rasters kept for return visits | 192 MiB | 64 MiB | 24 MiB |
+| PDF engines (a parser and a renderer thread each) | 3 with 8+ cores, else 2 | 2 with 4+ cores, else 1 | 1 |
+| Pages per engine whose decoded images stay ready | 3 | 2 | 2 |
+
+- A page is rendered at exactly the device pixels it occupies. Past the
+  whole-page limit the page keeps that raster and only its visible region is
+  rendered at full resolution (one extra raster per visible page, about the
+  size of the window), so deep zoom does not grow memory with the zoom level.
+- Rasters are reference-counted and shared. Scroll view shows the shared
+  canvas itself. A book page's CPU pixels are released as soon as its texture
+  is on the GPU; page textures carry mipmaps (one third more memory) so text
+  stays clean while a sheet is seen at an angle.
+- The book keeps the spreads around the reader ready, nearest first, in the
+  direction of reading, within the GPU budget. Superseded textures are
+  disposed once nothing on screen uses them. Rasters nobody uses are kept,
+  least recently used first out, within the return-visit budget, and visible
+  pages are never evicted.
+- Engines keep the decoded images of the last few pages they painted, so
+  zooming in on a page does not decode it again. Once an engine has painted
+  200 pages, its document-wide PDF.js caches are cleared at the next 30 seconds
+  without rendering.
+- Files are read in 256 KiB ranges on demand; nothing reads the whole file.
+- Closing a document cancels its work and frees its rasters, textures and
+  WebGL context. The PDF threads stay warm for the next file; after ten
+  seconds without a document they are replaced by one fresh pair, which
+  returns what the old ones had accumulated (heaps, decoder memory, images
+  cached on the GPU).
+- Images the PDF parser assembles are kept in ordinary memory rather than on
+  GPU-backed canvases, where each one was uploaded only to be read back.
+
+These limits bound the reader's own caches. Decoding a page needs working
+memory in proportion to the images on it, whatever the budgets; Electron, the
+graphics driver and the compositor add their own.
+
+## Measured
+
+Windows, Electron 44.4, the bundled 33 MB `public/sample.pdf`, a hidden
+1120x820 window on a machine in the top budget tier with three engines. Two
+cycles open the PDF, jump through pages 2, 4, ... 20 in book view, repeat the
+jumps in scroll view, return to book view and close. Sums over all of the
+app's processes, in MiB:
+
+| Stage | Working set 1.0.0 | Working set 1.1.0 | Private 1.0.0 | Private 1.1.0 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 221 | 229 | 80 | 85 |
+| First page, first open | 442 | 1057 | 496 | 992 |
+| Book, cycle 1 | 509 | 1488 | 642 | 1547 |
+| Scroll, cycle 1 | 505 | 1853 | 796 | 1824 |
+| Closed, cycle 1 | 450 | 1508 | 900 | 1716 |
+| Book, cycle 2 | 546 | 1793 | 918 | 2093 |
+| Scroll, cycle 2 | 527 | 1972 | 869 | 2117 |
+| Closed, two seconds later | 441 | 1427 | 917 | 1617 |
+| Closed, after the threads are replaced | — | 583 | — | 1095 |
+
+Reading this document takes roughly three to four times the memory it did in
+1.0.0: about 1.5-2 GB against 0.5 GB of working set. Most of the difference
+is three engines with their decoded images, the larger caches, and images the
+GPU process caches for them. After the idle replacement the working set
+returns to about 0.6 GB.
+
+These are snapshots of one document on one machine, not peaks and not a cap.
+Working sets include shared pages; private memory does not measure video
+memory. The renderer's main JavaScript heap is collected before each snapshot,
+the PDF threads' heaps are not. Run it yourself:
+
+```bash
+npm run profile:memory
+# Or, after building:
+node scripts/memory-profile.mjs benchmark-results/custom.json
+```
+
+For speed and sharpness, `npm run bench` after `npm run build` (see the
+README for results). Regression tests in `tests/memory.spec.js` check shared
+storage, the return-visit budget and its eviction order, that visible pages
+survive it, render priority across engines, cancellation, zero remaining page
+textures and raster leases after the book is torn down, on-demand file reads
+and that a closed document hands its threads to the next one.
+
+## The memory-first design of 1.0.0
+
+Everything below describes 1.0.0 and how it was measured. Its limits (12 MiB
+of unused rasters, a 24 MiB GPU page cache, four-megapixel rasters in fixed
+size buckets, one page decoded at a time, no mipmaps) no longer apply.
+
+### Changes
 
 - Visible pages share reference-counted raster canvases. Scroll view displays
   these directly, without creating a second full-size canvas for every page.
@@ -41,7 +138,7 @@ Electron, graphics drivers, and compositor buffers consume additional memory.
 High zoom retains larger page rasters; returning to fit reduces them again.
 Native acrylic and the existing blur toggle are unchanged.
 
-## Measurement
+### Measurement
 
 Measured on Windows using Electron 44.4.0 and the bundled 33 MB `public/sample.pdf`.
 The same hidden 1120x820 desktop window, default zoom, and blur enabled were used
@@ -71,7 +168,7 @@ can still be in progress. Chromium and drivers can retain allocations after
 application resources are disposed. Results vary with PDF content, GPU,
 display scale, and window size.
 
-## Second optimization pass
+### Second optimization pass
 
 The additional changes are on-demand local-file reads, releasing CPU copies of
 uploaded book textures, and clearing idle raster caches. Blur, page raster
@@ -103,7 +200,7 @@ metric. The two-cycle script took about 134 seconds versus 142 seconds before;
 this includes UI automation and is not an isolated rendering-speed benchmark.
 Raw runs are `benchmark-results/pass2-before.json` and `pass2-final.json`.
 
-## Page-turn responsiveness
+### Page-turn responsiveness
 
 The memory-only configuration decoded neighboring pages after each click.
 Book mode now prepares the next and previous spreads while reading, uploads
