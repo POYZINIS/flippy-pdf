@@ -15,9 +15,11 @@ class Documents {
     if (!stat.isFile() || !/\.pdf$/i.test(filename)) throw new Error('Choose a PDF file.');
     if (!stat.size) throw new Error('This PDF is empty.');
     const id = randomUUID();
-    this.files.set(id, { filename, size: stat.size });
+    // One handle for the life of the document: pages are read in many small
+    // ranges, and reopening the file for each would dominate their cost.
+    this.files.set(id, { filename, size: stat.size, handle: await fs.open(filename, 'r') });
     // Only the current document and a replacement awaiting React are needed.
-    while (this.files.size > 2) this.files.delete(this.files.keys().next().value);
+    while (this.files.size > 2) this.release(this.files.keys().next().value);
     return { id, name: path.basename(filename), size: stat.size, type: 'application/pdf' };
   }
 
@@ -26,20 +28,21 @@ class Documents {
     if (!file || !Number.isSafeInteger(begin) || !Number.isSafeInteger(end) || begin < 0 || end <= begin || end > file.size || end - begin > 4 * 1024 ** 2) {
       throw new Error('Invalid PDF read request.');
     }
-    const handle = await fs.open(file.filename, 'r');
-    try {
-      const data = Buffer.alloc(end - begin);
-      let offset = 0;
-      while (offset < data.length) {
-        const { bytesRead } = await handle.read(data, offset, data.length - offset, begin + offset);
-        if (!bytesRead) throw new Error('The PDF file changed or could not be read.');
-        offset += bytesRead;
-      }
-      return data;
-    } finally { await handle.close(); }
+    const data = Buffer.allocUnsafe(end - begin);
+    let offset = 0;
+    while (offset < data.length) {
+      const { bytesRead } = await file.handle.read(data, offset, data.length - offset, begin + offset);
+      if (!bytesRead) throw new Error('The PDF file changed or could not be read.');
+      offset += bytesRead;
+    }
+    return data;
   }
 
-  release(id) { this.files.delete(id); }
+  release(id) {
+    const file = this.files.get(id);
+    this.files.delete(id);
+    file?.handle.close().catch(() => {});
+  }
 }
 
 module.exports = { pdfArgument, Documents };

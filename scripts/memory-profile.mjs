@@ -61,6 +61,9 @@ try {
   }
   await page.waitForTimeout(2000);
   await snapshot('closed-settled');
+  // The PDF threads are replaced after ten seconds without a document.
+  await page.waitForTimeout(12000);
+  await snapshot('closed-idle');
   if (errors.length) throw new Error(errors.join('\n'));
   await mkdir(path.dirname(output), { recursive: true });
   await writeFile(output, JSON.stringify({ sample: 'public/sample.pdf', blur: true, gcBeforeSnapshots: true, results }, null, 2));

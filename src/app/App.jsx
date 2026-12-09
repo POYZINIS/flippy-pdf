@@ -3,10 +3,21 @@ import { Icon } from './Icon.jsx';
 import { Text } from './Text.jsx';
 import { BookView, ScrollView } from './Reader.jsx';
 import { Settings } from './Settings.jsx';
+import { MAX_ZOOM, MIN_ZOOM } from './raster.js';
 
 const initialState = { page: 1, total: 0, zoom: 1, atStart: true, atEnd: true };
 function preference(key, fallback) { try { return localStorage.getItem(key) || fallback; } catch { return fallback; } }
 function save(key, value) { try { localStorage.setItem(key, value); } catch { /* Private browsing can disable storage. */ } }
+
+// Start the PDF engine's threads and load the book renderer ahead of the
+// first document, so opening one only has to read and paint it.
+function prepare() {
+  import('./pdfjs.js').then(({ warm }) => warm(1)).catch(() => {});
+  import('./PdfDocument.js').catch(() => {});
+  import('./BookRenderer.js').catch(() => {});
+}
+// Windows starts the reader to show a document, so it gets ready at once.
+if (window.desktop) prepare();
 
 function IconButton({ icon, label, className = '', ...props }) {
   return <button type="button" className={`icon-button ${className}`} aria-label={label} title={label} {...props}><Icon name={icon} size={17} /></button>;
@@ -53,6 +64,14 @@ export function App() {
     return desktop.onState(setWindowState);
   }, []);
 
+  // In a browser the page appears first; the engine follows when it is idle.
+  useEffect(() => {
+    if (desktop) return;
+    if (!window.requestIdleCallback) { const timer = setTimeout(prepare, 200); return () => clearTimeout(timer); }
+    const id = requestIdleCallback(prepare, { timeout: 1000 });
+    return () => cancelIdleCallback(id);
+  }, []);
+
   const openFiles = useCallback(files => {
     if (!files?.length) return;
     if (files.length !== 1) { setError('Choose one PDF.'); return; }
@@ -79,6 +98,8 @@ export function App() {
       openFiles([{
         ...descriptor,
         async readRange(begin, end) {
+          if (closed) throw new DOMException('PDF closed', 'AbortError');
+          if (end - begin <= 4 * 1024 ** 2) return desktop.readPdfRange(descriptor.id, begin, end);
           const data = new Uint8Array(end - begin);
           for (let offset = begin; offset < end; offset += 4 * 1024 ** 2) {
             if (closed) throw new DOMException('PDF closed', 'AbortError');
@@ -97,6 +118,8 @@ export function App() {
     if (!file) return;
     let active = true;
     let source;
+    // The book's own code loads while the document opens.
+    import('./BookRenderer.js').catch(() => {});
     import('./PdfDocument.js').then(async ({ PdfDocument }) => {
       if (!active) return;
       source = new PdfDocument();
@@ -187,9 +210,9 @@ export function App() {
         <label className="page-counter"><input aria-label="Page number" inputMode="numeric" value={pageInput} onChange={event => setPageInput(event.target.value)} onBlur={commitPage} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }} /><Text size={11}>{`/ ${reader.total || pdf.total}`}</Text></label>
         <IconButton icon="right" label="Next page" disabled={reader.atEnd} onClick={() => api.current?.next()} />
         <span className="toolbar-divider" />
-        <IconButton icon="minus" label="Zoom out" disabled={reader.zoom <= .35} onClick={() => api.current?.setZoom(reader.zoom / 1.2)} />
+        <IconButton icon="minus" label="Zoom out" disabled={reader.zoom <= MIN_ZOOM} onClick={() => api.current?.setZoom(reader.zoom / 1.2)} />
         <button type="button" className="zoom-value" aria-label="Fit to window" title="Fit to window (0)" onClick={() => api.current?.fitToWindow()}><Text size={11}>{`${Math.round(reader.zoom * 100)}%`}</Text></button>
-        <IconButton icon="plus" label="Zoom in" disabled={reader.zoom >= 4} onClick={() => api.current?.setZoom(reader.zoom * 1.2)} />
+        <IconButton icon="plus" label="Zoom in" disabled={reader.zoom >= MAX_ZOOM} onClick={() => api.current?.setZoom(reader.zoom * 1.2)} />
         <IconButton icon="fit" label="Fit to screen" title="Fit to screen (0)" onClick={() => api.current?.fitToScreen()} />
         {!desktop && document.fullscreenEnabled && <IconButton icon="expand" label="Fullscreen" onClick={toggleFullscreen} />}
       </div>
